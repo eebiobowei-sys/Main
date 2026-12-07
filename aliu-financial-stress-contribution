@@ -1,0 +1,135 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.model_selection import GroupKFold
+from sklearn.metrics import log_loss, roc_auc_score
+from sklearn.ensemble import HistGradientBoostingClassifier
+
+# ==========================================
+# 1. Load Data
+# ==========================================
+train = pd.read_csv('Train (1).csv')
+test = pd.read_csv('Test.csv')
+
+print(f"Train shape: {train.shape} | Test shape: {test.shape}")
+print(f"Target positive rate: {train['liquidity_stress_next_30d'].mean():.4f}")
+
+# ==========================================
+# 2. Domain Feature Engineering
+# ==========================================
+def engineer_features(df):
+    out = df.copy()
+    
+    # Balance trajectory & drawdown features (M1 = most recent, M6 = oldest)
+    bal_cols = [f'm{i}_daily_avg_bal' for i in range(1, 7)]
+    out['bal_mean_6m'] = out[bal_cols].mean(axis=1)
+    out['bal_std_6m'] = out[bal_cols].std(axis=1)
+    out['bal_min_6m'] = out[bal_cols].min(axis=1)
+    out['bal_max_6m'] = out[bal_cols].max(axis=1)
+    out['bal_recent_3m_mean'] = out[['m1_daily_avg_bal', 'm2_daily_avg_bal', 'm3_daily_avg_bal']].mean(axis=1)
+    out['bal_older_3m_mean'] = out[['m4_daily_avg_bal', 'm5_daily_avg_bal', 'm6_daily_avg_bal']].mean(axis=1)
+    out['bal_3m_shift'] = out['bal_recent_3m_mean'] - out['bal_older_3m_mean']
+    out['bal_3m_ratio'] = (out['bal_recent_3m_mean'] + 1.0) / (out['bal_older_3m_mean'] + 1.0)
+    out['bal_m1_vs_m6'] = out['m1_daily_avg_bal'] - out['m6_daily_avg_bal']
+    out['bal_m1_to_max_ratio'] = (out['m1_daily_avg_bal'] + 1.0) / (out['bal_max_6m'] + 1.0)
+    out['bal_to_arpu'] = out['bal_mean_6m'] / (out['arpu'] + 1.0)
+
+    # Monthly inflows, outflows, and net cashflow
+    for m in range(1, 7):
+        inflow = (
+            out[f'm{m}_received_total_value'] +
+            out[f'm{m}_deposit_total_value'] +
+            out[f'm{m}_transfer_from_bank_total_value']
+        )
+        outflow = (
+            out[f'm{m}_mm_send_total_value'] +
+            out[f'm{m}_merchantpay_total_value'] +
+            out[f'm{m}_paybill_total_value'] +
+            out[f'm{m}_withdraw_total_value']
+        )
+        out[f'm{m}_total_inflow'] = inflow
+        out[f'm{m}_total_outflow'] = outflow
+        out[f'm{m}_net_flow'] = inflow - outflow
+        out[f'm{m}_outflow_to_inflow'] = (outflow + 1.0) / (inflow + 1.0)
+        out[f'm{m}_withdraw_share'] = out[f'm{m}_withdraw_total_value'] / (outflow + 1.0)
+        out[f'm{m}_inflow_to_bal'] = inflow / (out[f'm{m}_daily_avg_bal'] + 1.0)
+
+    # Aggregated 6m & recent vs older cashflow/network features
+    out['inflow_recent_3m'] = out[['m1_total_inflow', 'm2_total_inflow', 'm3_total_inflow']].sum(axis=1)
+    out['inflow_older_3m'] = out[['m4_total_inflow', 'm5_total_inflow', 'm6_total_inflow']].sum(axis=1)
+    out['inflow_3m_ratio'] = (out['inflow_recent_3m'] + 1.0) / (out['inflow_older_3m'] + 1.0)
+    out['outflow_recent_3m'] = out[['m1_total_outflow', 'm2_total_outflow', 'm3_total_outflow']].sum(axis=1)
+    out['outflow_older_3m'] = out[['m4_total_outflow', 'm5_total_outflow', 'm6_total_outflow']].sum(axis=1)
+    out['outflow_3m_ratio'] = (out['outflow_recent_3m'] + 1.0) / (out['outflow_older_3m'] + 1.0)
+    out['net_flow_6m'] = out[[f'm{m}_net_flow' for m in range(1, 7)]].sum(axis=1)
+    out['deposit_agents_sum_6m'] = out[[f'm{m}_deposit_agents' for m in range(1, 7)]].sum(axis=1)
+    out['received_senders_sum_6m'] = out[[f'm{m}_received_senders' for m in range(1, 7)]].sum(axis=1)
+    out['withdraw_vol_sum_6m'] = out[[f'm{m}_withdraw_volume' for m in range(1, 7)]].sum(axis=1)
+    out['active_months_count'] = sum(
+        (out[f'm{m}_total_inflow'] + out[f'm{m}_total_outflow']) > 0 for m in range(1, 7)
+    )
+    return out
+
+train_fe = engineer_features(train)
+test_fe = engineer_features(test)
+
+# ==========================================
+# 3. GroupKFold Cross-Validation & Training
+# ==========================================
+profile_cols = ['arpu', 'age', 'gender', 'region', 'smartphone', 'segment', 'earning_pattern', 'x_90_d_activity_rate']
+groups = train[profile_cols].astype(str).agg('|'.join, axis=1)
+
+cat_cols = ['gender', 'region', 'smartphone', 'segment', 'earning_pattern']
+feature_cols = [c for c in train_fe.columns if c not in ['ID', 'liquidity_stress_next_30d']]
+
+for c in cat_cols:
+    train_fe[c] = train_fe[c].astype('category')
+    test_fe[c] = test_fe[c].astype('category')
+
+X = train_fe[feature_cols]
+y = train_fe['liquidity_stress_next_30d'].values
+X_test = test_fe[feature_cols]
+
+gkf = GroupKFold(n_splits=5)
+oof_a = np.zeros(len(train_fe))
+oof_b = np.zeros(len(train_fe))
+test_a = np.zeros(len(test_fe))
+test_b = np.zeros(len(test_fe))
+
+for fold, (tr_idx, va_idx) in enumerate(gkf.split(X, y, groups)):
+    model_a = HistGradientBoostingClassifier(
+        learning_rate=0.04, max_iter=450, max_leaf_nodes=31,
+        min_samples_leaf=50, l2_regularization=5.0,
+        categorical_features=cat_cols, early_stopping=True,
+        validation_fraction=0.1, random_state=42 + fold
+    )
+    model_a.fit(X.iloc[tr_idx], y[tr_idx])
+    oof_a[va_idx] = model_a.predict_proba(X.iloc[va_idx])[:, 1]
+    test_a += model_a.predict_proba(X_test)[:, 1] / 5.0
+
+    model_b = HistGradientBoostingClassifier(
+        learning_rate=0.03, max_iter=550, max_leaf_nodes=45,
+        min_samples_leaf=75, l2_regularization=10.0, max_features=0.75,
+        categorical_features=cat_cols, early_stopping=True,
+        validation_fraction=0.1, random_state=100 + fold
+    )
+    model_b.fit(X.iloc[tr_idx], y[tr_idx])
+    oof_b[va_idx] = model_b.predict_proba(X.iloc[va_idx])[:, 1]
+    test_b += model_b.predict_proba(X_test)[:, 1] / 5.0
+
+oof_ens = 0.5 * oof_a + 0.5 * oof_b
+test_ens = 0.5 * test_a + 0.5 * test_b
+
+print(f"Model A  | Log Loss: {log_loss(y, oof_a):.5f} | ROC-AUC: {roc_auc_score(y, oof_a):.5f}")
+print(f"Model B  | Log Loss: {log_loss(y, oof_b):.5f} | ROC-AUC: {roc_auc_score(y, oof_b):.5f}")
+print(f"Ensemble | Log Loss: {log_loss(y, oof_ens):.5f} | ROC-AUC: {roc_auc_score(y, oof_ens):.5f}")
+
+# ==========================================
+# 4. Export Submission File
+# ==========================================
+submission = pd.DataFrame({
+    'ID': test['ID'],
+    'liquidity_stress_next_30d': np.clip(test_ens, 1e-6, 1 - 1e-6)
+})
+submission.to_csv('submission.csv', index=False)
+print("Saved submission.csv:", submission.shape)
